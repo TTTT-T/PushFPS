@@ -370,6 +370,13 @@ void WebRtcSession::requestKeyframe() {
     }
 }
 
+void WebRtcSession::requestBitrate(unsigned int bitrateKbps) {
+    std::lock_guard lock(gate_->mutex);
+    if(!gate_->open||closed_)return;
+    ++rembRequests_;
+    try{if(video_)video_->requestBitrate(bitrateKbps);}catch(const std::exception& error){sendFailure(error);}
+}
+
 void WebRtcSession::close() {
     if (closed_.exchange(true)) return;
     {std::lock_guard lock(gate_->mutex);gate_->open=false;handshakeDone_=false;connected_=false;}
@@ -393,6 +400,7 @@ WebRtcStats WebRtcSession::stats() const {
     s.videoUnits = videoUnits_.load();
     s.audioPackets = audioPackets_.load();
     s.keyframeRequests = keyframeRequests_.load();
+    s.rembRequests = rembRequests_.load();
     s.videoBytes = videoBytes_.load();
     s.handshakeDone = handshakeDone_.load();
     if (const auto pc = gate_->open?pc_:nullptr) {

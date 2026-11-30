@@ -135,7 +135,7 @@ struct XboxSessionSource::Impl {
     std::condition_variable queueCv;
     std::deque<Unit> queue;
     bool stopDecode = false;
-    std::thread decodeThread, keepaliveThread;
+    std::thread decodeThread, keepaliveThread, adaptiveThread;
     CaptureCompressedDecoder decoder;
     bool decoderOpen = false;
     std::atomic<bool> hardwareDecodeStatus{false}; // stats never inspect the worker-owned decoder
@@ -389,6 +389,7 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
             std::lock_guard lock(p.inputMutex);
             p.streaming = true;
         }
+        p.adaptiveThread = std::thread([this] { adaptiveLoop(); });
         {
             std::lock_guard lock(mutex_);
             // A decoder startup failure can race this session-ready update.
@@ -466,6 +467,14 @@ void XboxSessionSource::decodeLoop() {
         p.lastKeyframeRequest = now;
         p.rtc.requestKeyframe();
     };
+    // Pacing (a small jitter buffer): release each access unit on its RTP schedule plus a few
+    // adaptive milliseconds, so a network burst cannot starve the decoder into a recovery
+    // cascade. The budget decays back toward 8 ms when arrivals settle, and re-anchors after
+    // a recovery gap instead of inflating forever.
+    uint32_t paceRtp0 = 0;
+    Clock::time_point paceStart{};
+    double paceLateMs = 0.0, paceBudgetLogged = 8.0;
+    bool paceAnchor = false;
     log::info("xbox", "decode thread started");
     for (;;) {
         Impl::Unit unit;
@@ -484,6 +493,7 @@ void XboxSessionSource::decodeLoop() {
             seenKeyframe = false;
             recovering = true;
             metas.clear();
+            paceAnchor = false;
             requestKeyframe();
             log::warn("xbox-decode-recovery", "input queue lost access units; history reset, waiting for keyframe");
         }
@@ -513,6 +523,34 @@ void XboxSessionSource::decodeLoop() {
         metas.push_back({pts,unit.arrival,unit.rtp,host100ns(),0});
         if (metas.size() > 64) metas.pop_front();
 
+        if (!paceAnchor) {
+            paceAnchor = true;
+            paceRtp0 = unit.rtp;
+            paceStart = Clock::now();
+        } else {
+            const int64_t rtpDelta = int64_t(unit.rtp - paceRtp0);
+            const double budgetMs = std::min(50.0, std::max(8.0, 8.0 + paceLateMs));
+            const auto scheduled = paceStart + std::chrono::nanoseconds(rtpDelta * 1000000000LL / 90000)
+                                 + std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double, std::milli>(budgetMs));
+            const auto now = Clock::now();
+            const double lateMs = now >= scheduled ? std::chrono::duration<double, std::milli>(now - scheduled).count() : 0.0;
+            if (lateMs > 250.0) {
+                // Far behind the schedule (a recovery gap or a stall): re-anchor instead of
+                // inflating the buffer forever.
+                paceAnchor = false;
+            } else if (now < scheduled) {
+                std::this_thread::sleep_until(scheduled);
+                paceLateMs *= 0.9;
+            } else {
+                paceLateMs = paceLateMs * 0.9 + 0.1 * std::min(lateMs, 200.0);
+            }
+            const double budget = std::min(50.0, std::max(8.0, 8.0 + paceLateMs));
+            if (budget - paceBudgetLogged > 4.0 || paceBudgetLogged - budget > 4.0) {
+                paceBudgetLogged = budget;
+                log::info("xbox-pacing", std::format("decoder buffer {:.0f} ms", budget));
+            }
+        }
+
         const auto begin = Clock::now();
         const bool needsTarget = p.decoder.framesDecoded() == 0 || !p.decoder.hardwareActive();
         AVFrame* target = needsTarget ? allocNv12(p.width, p.height) : p.dummyTarget;
@@ -528,6 +566,7 @@ void XboxSessionSource::decodeLoop() {
                 seenKeyframe = false;
                 recovering = true;
                 metas.clear();
+                paceAnchor = false;
                 const std::string error = p.decoder.lastError();
                 const bool wasHardware = p.decoder.hardwareActive();
                 const auto action = recovery.failed(wasHardware);
@@ -634,6 +673,57 @@ void XboxSessionSource::decodeLoop() {
         publish(std::move(frame), packet, info);
     }
     log::info("xbox", "decode thread stopped");
+}
+
+// Adaptive bitrate (a simplified GCC): the console's encoder honours REMB (its answer
+// advertises goog-remb), and libwebrtc's receiver sends the same feedback for the official
+// browser client. We cannot see RTP sequence gaps from here, so we watch our own pain
+// signals - queue overflows and decode errors - lower the REMB target when they appear,
+// and creep back up while the stream stays clean.
+void XboxSessionSource::adaptiveLoop() {
+    auto& p = *p_;
+    uint64_t lastBytes = 0, lastDropped = 0, lastErrors = 0;
+    double probeMbps = 0;
+    unsigned probeWindows = 0, stableWindows = 0, lossWindows = 0, logTicks = 0;
+    bool probing = true;
+    unsigned targetKbps = 0;
+    log::info("xbox-adaptive", "started");
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (p.stopDecode || !p.streaming.load()) break;
+        const uint64_t bytes = p.rtc.stats().videoBytes;
+        const uint64_t dropped = p.dropped.load(), errors = p.errors.load();
+        const double mbps = double(bytes - std::min(bytes, lastBytes)) * 8.0 / 1e6;
+        lastBytes = bytes;
+        const uint64_t dDropped = dropped - std::min(dropped, lastDropped); lastDropped = dropped;
+        const uint64_t dErrors = errors - std::min(errors, lastErrors); lastErrors = errors;
+        const bool pain = dDropped || dErrors;
+        if (++logTicks % 10 == 0)
+            log::info("xbox-adaptive", std::format("{:.1f} Mbps dropped+{} errors+{} target {} kbps", mbps, dDropped, dErrors, probing ? 0u : targetKbps));
+        if (probing) {
+            probeMbps = std::max(probeMbps, mbps);
+            if (++probeWindows < 3) continue;
+            targetKbps = unsigned(std::min(20000.0, std::max(4000.0, probeMbps * 1.15 * 1000.0)));
+            probing = false;
+            p.rtc.requestBitrate(targetKbps);
+            log::info("xbox-adaptive", std::format("target {} kbps (probe {:.1f} Mbps)", targetKbps, probeMbps));
+            continue;
+        }
+        lossWindows = pain ? std::min(4u, lossWindows + 1) : (lossWindows ? lossWindows - 1 : 0);
+        stableWindows = pain ? 0 : stableWindows + 1;
+        if (lossWindows >= 3 && targetKbps > 3000) {
+            targetKbps = unsigned(targetKbps * 0.8);
+            p.rtc.requestBitrate(targetKbps);
+            stableWindows = 0;
+            log::warn("xbox-adaptive", std::format("loss: target {} kbps", targetKbps));
+        } else if (stableWindows >= 30 && targetKbps < 20000) {
+            targetKbps = unsigned(std::min<unsigned>(20000, targetKbps + targetKbps / 20));
+            p.rtc.requestBitrate(targetKbps);
+            stableWindows = 0;
+            log::info("xbox-adaptive", std::format("recovered: target {} kbps", targetKbps));
+        }
+    }
+    log::info("xbox-adaptive", "stopped");
 }
 
 void XboxSessionSource::publish(std::shared_ptr<AVFrame> frame, const pipeline::FramePacket& packet, const SourceInfo& info) {
@@ -768,6 +858,7 @@ void XboxSessionSource::close() noexcept {
             p.stopDecode = true;
         }
         p.queueCv.notify_all();
+        if (p.adaptiveThread.joinable()) p.adaptiveThread.join();
         if (p.decodeThread.joinable()) p.decodeThread.join();
         if (p.keepaliveThread.joinable()) p.keepaliveThread.join();
         p.rtc.close();

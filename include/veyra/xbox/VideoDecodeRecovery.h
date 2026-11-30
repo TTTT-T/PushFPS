@@ -8,6 +8,9 @@ enum class VideoDecodeRecoveryAction { ResetHistory, ReopenHardware, UseSoftware
 // A bad decoder must not be retried forever with new IDRs. Keep transient
 // loss on hardware, reopen that context once, then fall back once per session.
 // A successful picture clears consecutive errors, not the bounded reopen budget.
+// After both budgets are spent the session stays on its decoder and waits for the
+// next IDR instead of ending the stream: a network burst must never close a
+// session (Stop is kept in the enum for compatibility but is never returned).
 class VideoDecodeRecovery {
 public:
     VideoDecodeRecoveryAction failed(bool hardware) {
@@ -21,7 +24,7 @@ public:
             softwareUsed_ = true;
             return VideoDecodeRecoveryAction::UseSoftware;
         }
-        return VideoDecodeRecoveryAction::Stop;
+        return VideoDecodeRecoveryAction::ResetHistory;
     }
     void picture() { consecutiveFailures_ = 0; }
 private:

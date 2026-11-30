@@ -88,6 +88,7 @@ private:
     struct Impl;
     void run(XboxConnectDesc desc);
     void decodeLoop();
+    void adaptiveLoop();
     void publish(std::shared_ptr<AVFrame> frame, const pipeline::FramePacket& packet, const SourceInfo& info);
     void setState(XboxStats::State state, std::wstring message);
 

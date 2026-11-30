@@ -47,7 +47,7 @@ struct WebRtcCallbacks {
 struct WebRtcStats {
     uint64_t bytesReceived = 0;      // data channels (libdatachannel's count)
     uint64_t videoBytes = 0;         // access units handed to the decoder
-    uint64_t videoUnits = 0, audioPackets = 0, keyframeRequests = 0;
+    uint64_t videoUnits = 0, audioPackets = 0, keyframeRequests = 0, rembRequests = 0;
     double rttMs = 0;
     bool handshakeDone = false;
 };
@@ -73,6 +73,9 @@ public:
 
     void sendGamepad(const GamepadFrame& frame);   // sent when it changes, and at least every 33 ms by the caller
     void requestKeyframe();
+    // REMB bandwidth hint to the console's encoder (its answer advertises goog-remb). The
+    // official browser client sends the same feedback through libwebrtc's GCC.
+    void requestBitrate(unsigned int bitrateKbps);
     void videoPresented(uint32_t rtpTimestamp,int64_t arrival,int64_t submitted,int64_t decoded,int64_t presented);
     void close();
 
@@ -104,7 +107,7 @@ private:
     std::condition_variable changed_;
     std::atomic<bool> connected_{false}, failed_{false}, closed_{false}, handshakeDone_{false}, handshakeSent_{false};
     std::atomic<uint32_t> inputSequence_{0};
-    std::atomic<uint64_t> videoUnits_{0}, audioPackets_{0}, keyframeRequests_{0}, videoBytes_{0};
+    std::atomic<uint64_t> videoUnits_{0}, audioPackets_{0}, keyframeRequests_{0}, videoBytes_{0}, rembRequests_{0};
     std::chrono::steady_clock::time_point origin_ = std::chrono::steady_clock::now();
     std::string failure_;
     std::string bindAddress_;
