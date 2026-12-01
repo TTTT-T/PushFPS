@@ -177,7 +177,15 @@ jobs:
         run: |
           git init -q vcpkg; git -C vcpkg remote add origin https://github.com/microsoft/vcpkg.git
           git -C vcpkg fetch -q --depth 1 origin $env:VCPKG_COMMIT; git -C vcpkg checkout -q FETCH_HEAD
-          & vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          # bootstrap's tls12-download helper kept failing on the runner with a junk HTTP status
+          # (618) while plain curl reached the same asset, so fetch the tool with curl's retries
+          # and read the pinned release tag from the tree just checked out.
+          $toolTag = (Get-Content vcpkg\scripts\vcpkg-tool-metadata.txt -Raw | Select-String 'VCPKG_TOOL_RELEASE_TAG=(\S+)').Matches[0].Groups[1].Value
+          $toolUrl = "https://github.com/microsoft/vcpkg-tool/releases/download/$toolTag/vcpkg.exe"
+          curl.exe -sfL --retry 8 --retry-delay 10 --retry-all-errors -o vcpkg\vcpkg.tmp.exe $toolUrl
+          if ($LASTEXITCODE -eq 0) { Move-Item -Force vcpkg\vcpkg.tmp.exe vcpkg\vcpkg.exe } else { & vcpkg\bootstrap-vcpkg.bat -disableMetrics }
+          & vcpkg\vcpkg.exe version --disable-metrics
+          Set-Content -Value "" -Path vcpkg\vcpkg.disable-metrics -Force
           New-Item -ItemType Directory -Force vcpkg-binary | Out-Null
           $env:VCPKG_DEFAULT_BINARY_CACHE = "$env:DEPS\vcpkg-binary"
           & vcpkg\vcpkg.exe install "ffmpeg[core,avcodec,avformat,avfilter,swresample,swscale]:x64-windows" --clean-after-build
