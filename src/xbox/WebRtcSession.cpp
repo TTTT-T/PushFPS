@@ -374,7 +374,9 @@ void WebRtcSession::requestBitrate(unsigned int bitrateKbps) {
     std::lock_guard lock(gate_->mutex);
     if(!gate_->open||closed_)return;
     ++rembRequests_;
-    try{if(video_)video_->requestBitrate(bitrateKbps);}catch(const std::exception& error){sendFailure(error);}
+    // libdatachannel's Track::requestBitrate feeds the value straight into the REMB
+    // Max-DLP field (RtcpRemb::setBitrate), which is bits per second, not kbps.
+    try{if(video_)video_->requestBitrate(bitrateKbps * 1000u);}catch(const std::exception& error){sendFailure(error);}
 }
 
 void WebRtcSession::close() {

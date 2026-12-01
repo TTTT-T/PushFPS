@@ -74,7 +74,8 @@ public:
     void sendGamepad(const GamepadFrame& frame);   // sent when it changes, and at least every 33 ms by the caller
     void requestKeyframe();
     // REMB bandwidth hint to the console's encoder (its answer advertises goog-remb). The
-    // official browser client sends the same feedback through libwebrtc's GCC.
+    // official browser client sends the same feedback through libwebrtc's GCC. The value
+    // is kilobits per second and is converted to bits per second for the REMB packet.
     void requestBitrate(unsigned int bitrateKbps);
     void videoPresented(uint32_t rtpTimestamp,int64_t arrival,int64_t submitted,int64_t decoded,int64_t presented);
     void close();
